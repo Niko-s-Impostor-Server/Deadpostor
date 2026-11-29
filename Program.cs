@@ -14,6 +14,7 @@ using Serilog;
 using Serilog.Events;
 
 const int DefaultPort = 22023;
+const string DefaultListenIp = "0.0.0.0";
 const string StaticCacheControl = "public, max-age=86400";
 var configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
 var config = JsonSerializer.Deserialize<ServerConfig>(File.ReadAllText(configPath), JsonSerializerOptions.Web);
@@ -21,6 +22,13 @@ if (config is null || !IPAddress.TryParse(config.PublicIp, out var publicIp) ||
     publicIp.AddressFamily != AddressFamily.InterNetwork)
 {
     throw new InvalidDataException("config.json requires an IPv4 PublicIp.");
+}
+
+if (!IPAddress.TryParse(config.HttpListenIp ?? DefaultListenIp, out var httpListenIp) ||
+    !IPAddress.TryParse(config.UdpListenIp ?? DefaultListenIp, out var udpListenIp) ||
+    udpListenIp.AddressFamily != AddressFamily.InterNetwork)
+{
+    throw new InvalidDataException("config.json requires a valid HttpListenIp and an IPv4 UdpListenIp.");
 }
 
 var httpPort = config.HttpPort ?? config.ListenPort ?? DefaultPort;
@@ -38,13 +46,14 @@ using var logger = new LoggerConfiguration()
     .CreateLogger();
 Log.Logger = logger;
 
+var httpEndpoint = new IPEndPoint(httpListenIp, httpPort);
 var builder = WebApplication.CreateSlimBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddSerilog(logger);
 builder.WebHost.ConfigureKestrel(options =>
 {
     options.AddServerHeader = false;
-    options.ListenAnyIP(httpPort);
+    options.Listen(httpEndpoint);
 });
 builder.Services.AddHazel();
 
@@ -100,9 +109,9 @@ staticApi.MapPost("/games", () => Results.Text("""{"Errors":[{"Reason":3}]}""", 
 
 var readers = app.Services.GetRequiredService<ObjectPool<MessageReader>>();
 using var certificate = LoadCertificate(config, publicIp);
-await using var game = new UdpConnectionListener(new IPEndPoint(IPAddress.Any, udpBasePort), readers);
-await using var auth = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, udpBasePort + 2), readers);
-await using var fullGame = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, udpBasePort + 3), readers);
+await using var game = new UdpConnectionListener(new IPEndPoint(udpListenIp, udpBasePort), readers);
+await using var auth = new DtlsConnectionListener(new IPEndPoint(udpListenIp, udpBasePort + 2), readers);
+await using var fullGame = new DtlsConnectionListener(new IPEndPoint(udpListenIp, udpBasePort + 3), readers);
 
 auth.SetCertificate(certificate);
 fullGame.SetCertificate(certificate);
@@ -114,8 +123,8 @@ await game.StartAsync();
 await auth.StartAsync();
 await fullGame.StartAsync();
 await app.StartAsync();
-Log.Information("Deadpostor listening on TCP {HttpPort} and UDP {UdpBasePort}, {AuthPort}, {FullDtlsPort}",
-    httpPort, udpBasePort, udpBasePort + 2, udpBasePort + 3);
+Log.Information("Deadpostor listening on TCP {HttpEndpoint} and UDP {GameEndpoint}, {AuthEndpoint}, {FullDtlsEndpoint}",
+    httpEndpoint, game.EndPoint, auth.EndPoint, fullGame.EndPoint);
 await app.WaitForShutdownAsync();
 
 static X509Certificate2 LoadCertificate(ServerConfig config, IPAddress publicIp)
@@ -140,7 +149,9 @@ static X509Certificate2 LoadCertificate(ServerConfig config, IPAddress publicIp)
 
 internal sealed record ServerConfig(
     string PublicIp,
+    string? HttpListenIp = null,
     int? HttpPort = null,
+    string? UdpListenIp = null,
     int? UdpBasePort = null,
     int? ListenPort = null,
     string? CertificatePath = null,

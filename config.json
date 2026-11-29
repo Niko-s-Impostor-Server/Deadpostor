@@ -1,6 +1,8 @@
 {
   "PublicIp": "127.0.0.1",
+  "HttpListenIp": "0.0.0.0",
   "HttpPort": 22023,
+  "UdpListenIp": "0.0.0.0",
   "UdpBasePort": 22023,
   "certificatePath": null,
   "keyPath": null,
