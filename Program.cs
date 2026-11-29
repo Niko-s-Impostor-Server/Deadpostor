@@ -1,0 +1,110 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using Deadpostor;
+using Impostor.Hazel;
+using Impostor.Hazel.Dtls;
+using Impostor.Hazel.Extensions;
+using Impostor.Hazel.Udp;
+using Microsoft.Extensions.ObjectPool;
+using Serilog;
+using Serilog.Events;
+
+var configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
+var config = JsonSerializer.Deserialize<ServerConfig>(File.ReadAllText(configPath));
+if (config is null || !IPAddress.TryParse(config.PublicIp, out var publicIp) ||
+    publicIp.AddressFamily != AddressFamily.InterNetwork || config.ListenPort is < 1 or > 65532)
+{
+    throw new InvalidDataException("config.json requires an IPv4 PublicIp and a ListenPort between 1 and 65532.");
+}
+
+using var logger = new LoggerConfiguration()
+    .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
+    .WriteTo.Console()
+    .CreateLogger();
+Log.Logger = logger;
+
+var port = config.ListenPort;
+var builder = WebApplication.CreateSlimBuilder(args);
+builder.Logging.ClearProviders();
+builder.Logging.AddSerilog(logger);
+builder.WebHost.ConfigureKestrel(options => options.ListenAnyIP(port));
+builder.Services.AddHazel();
+
+await using var app = builder.Build();
+var hostAddress = JsonSerializer.Serialize(new
+{
+    Ip = BinaryPrimitives.ReadUInt32LittleEndian(publicIp.GetAddressBytes()),
+    Port = port,
+});
+
+app.MapPost("/api/user", (TokenRequest request, HttpResponse response) =>
+{
+    response.Headers.CacheControl = "no-store";
+    var token = new
+    {
+        Content = new { request.Puid, request.ClientVersion, ExpiresAt = DateTime.UtcNow.AddSeconds(10) },
+        Hash = "Deadpostor",
+    };
+    return Results.Text(Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(token)));
+});
+
+var staticApi = app.MapGroup("/api");
+staticApi.AddEndpointFilter((context, next) =>
+{
+    context.HttpContext.Response.Headers.CacheControl = "public, max-age=86400";
+    return next(context);
+});
+staticApi.MapPut("/games", () => Results.Text(hostAddress, "application/json"));
+staticApi.MapGet("/games", () => Results.Text("[]", "application/json"));
+staticApi.MapGet("/filters", () => Results.Text("""{"filters":[]}""", "application/json"));
+staticApi.MapGet("/filtertags", () => Results.Text("[]", "application/json"));
+staticApi.MapGet("/games/filtered", () => Results.Text(
+    """{"games":[],"metadata":{"allGamesCount":0,"matchingGamesCount":0}}""", "application/json"));
+staticApi.MapGet("/games/{gameId}", () => Results.Text(
+    """{"Errors":[{"Reason":"GameNotFound"}],"Game":null}""", "application/json", statusCode: 404));
+staticApi.MapPost("/games", () => Results.Text("""{"Errors":[{"Reason":3}]}""", "application/json", statusCode: 404));
+
+var readers = app.Services.GetRequiredService<ObjectPool<MessageReader>>();
+using var certificate = LoadCertificate(publicIp);
+await using var game = new UdpConnectionListener(new IPEndPoint(IPAddress.Any, port), readers);
+await using var auth = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, port + 2), readers);
+await using var fullGame = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, port + 3), readers);
+
+auth.SetCertificate(certificate);
+fullGame.SetCertificate(certificate);
+auth.NewConnection = GameConnection.SendZeroNonceAsync;
+game.NewConnection = request => GameConnection.OnHelloAsync(request, fullDtls: false);
+fullGame.NewConnection = request => GameConnection.OnHelloAsync(request, fullDtls: true);
+
+await game.StartAsync();
+await auth.StartAsync();
+await fullGame.StartAsync();
+await app.StartAsync();
+Log.Information("Deadpostor listening on TCP/UDP {Port} and UDP {AuthPort}, {FullDtlsPort}", port, port + 2, port + 3);
+await app.WaitForShutdownAsync();
+
+static X509Certificate2 LoadCertificate(IPAddress publicIp)
+{
+    var certificatePath = Path.Combine(AppContext.BaseDirectory, "server.pem");
+    var keyPath = Path.Combine(AppContext.BaseDirectory, "server.key");
+    if (File.Exists(certificatePath) || File.Exists(keyPath))
+    {
+        return X509Certificate2.CreateFromPemFile(certificatePath, keyPath);
+    }
+
+    using var rsa = RSA.Create(2048);
+    var request = new CertificateRequest("CN=Deadpostor", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+    var names = new SubjectAlternativeNameBuilder();
+    names.AddIpAddress(publicIp);
+    request.CertificateExtensions.Add(names.Build());
+    var now = DateTimeOffset.UtcNow;
+    return request.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(1));
+}
+
+internal sealed record ServerConfig(string PublicIp, int ListenPort);
+
+internal sealed record TokenRequest(string Puid, int ClientVersion);
