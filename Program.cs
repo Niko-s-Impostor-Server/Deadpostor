@@ -13,12 +13,21 @@ using Microsoft.Extensions.ObjectPool;
 using Serilog;
 using Serilog.Events;
 
+const int DefaultPort = 22023;
+const string StaticCacheControl = "public, max-age=86400";
 var configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
 var config = JsonSerializer.Deserialize<ServerConfig>(File.ReadAllText(configPath), JsonSerializerOptions.Web);
 if (config is null || !IPAddress.TryParse(config.PublicIp, out var publicIp) ||
-    publicIp.AddressFamily != AddressFamily.InterNetwork || config.ListenPort is < 1 or > 65532)
+    publicIp.AddressFamily != AddressFamily.InterNetwork)
 {
-    throw new InvalidDataException("config.json requires an IPv4 PublicIp and a ListenPort between 1 and 65532.");
+    throw new InvalidDataException("config.json requires an IPv4 PublicIp.");
+}
+
+var httpPort = config.HttpPort ?? config.ListenPort ?? DefaultPort;
+var udpBasePort = config.UdpBasePort ?? config.ListenPort ?? DefaultPort;
+if (httpPort is < 1 or > 65535 || udpBasePort is < 1 or > 65532)
+{
+    throw new InvalidDataException("config.json requires HttpPort between 1 and 65535 and UdpBasePort between 1 and 65532.");
 }
 
 var logPath = Path.Combine(Directory.GetCurrentDirectory(), "logs", "deadpostor-.log");
@@ -29,18 +38,37 @@ using var logger = new LoggerConfiguration()
     .CreateLogger();
 Log.Logger = logger;
 
-var port = config.ListenPort;
 var builder = WebApplication.CreateSlimBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddSerilog(logger);
-builder.WebHost.ConfigureKestrel(options => options.ListenAnyIP(port));
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.AddServerHeader = false;
+    options.ListenAnyIP(httpPort);
+});
 builder.Services.AddHazel();
 
 await using var app = builder.Build();
+app.Use((context, next) =>
+{
+    var response = context.Response;
+    response.OnStarting(() =>
+    {
+        response.Headers.Server = "Deadpostor";
+        if (response.StatusCode == StatusCodes.Status404NotFound)
+        {
+            response.Headers.CacheControl = StaticCacheControl;
+        }
+
+        return Task.CompletedTask;
+    });
+    return next(context);
+});
+
 var hostAddress = JsonSerializer.Serialize(new
 {
     Ip = BinaryPrimitives.ReadUInt32LittleEndian(publicIp.GetAddressBytes()),
-    Port = port,
+    Port = udpBasePort,
 });
 
 app.MapPost("/api/user", (TokenRequest request, HttpResponse response) =>
@@ -57,7 +85,7 @@ app.MapPost("/api/user", (TokenRequest request, HttpResponse response) =>
 var staticApi = app.MapGroup("/api");
 staticApi.AddEndpointFilter((context, next) =>
 {
-    context.HttpContext.Response.Headers.CacheControl = "public, max-age=86400";
+    context.HttpContext.Response.Headers.CacheControl = StaticCacheControl;
     return next(context);
 });
 staticApi.MapPut("/games", () => Results.Text(hostAddress, "application/json"));
@@ -72,9 +100,9 @@ staticApi.MapPost("/games", () => Results.Text("""{"Errors":[{"Reason":3}]}""", 
 
 var readers = app.Services.GetRequiredService<ObjectPool<MessageReader>>();
 using var certificate = LoadCertificate(config, publicIp);
-await using var game = new UdpConnectionListener(new IPEndPoint(IPAddress.Any, port), readers);
-await using var auth = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, port + 2), readers);
-await using var fullGame = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, port + 3), readers);
+await using var game = new UdpConnectionListener(new IPEndPoint(IPAddress.Any, udpBasePort), readers);
+await using var auth = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, udpBasePort + 2), readers);
+await using var fullGame = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, udpBasePort + 3), readers);
 
 auth.SetCertificate(certificate);
 fullGame.SetCertificate(certificate);
@@ -86,7 +114,8 @@ await game.StartAsync();
 await auth.StartAsync();
 await fullGame.StartAsync();
 await app.StartAsync();
-Log.Information("Deadpostor listening on TCP/UDP {Port} and UDP {AuthPort}, {FullDtlsPort}", port, port + 2, port + 3);
+Log.Information("Deadpostor listening on TCP {HttpPort} and UDP {UdpBasePort}, {AuthPort}, {FullDtlsPort}",
+    httpPort, udpBasePort, udpBasePort + 2, udpBasePort + 3);
 await app.WaitForShutdownAsync();
 
 static X509Certificate2 LoadCertificate(ServerConfig config, IPAddress publicIp)
@@ -111,7 +140,9 @@ static X509Certificate2 LoadCertificate(ServerConfig config, IPAddress publicIp)
 
 internal sealed record ServerConfig(
     string PublicIp,
-    int ListenPort,
+    int? HttpPort = null,
+    int? UdpBasePort = null,
+    int? ListenPort = null,
     string? CertificatePath = null,
     string? KeyPath = null,
     IReadOnlyDictionary<string, string>? KickMessages = null);
