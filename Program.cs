@@ -99,7 +99,8 @@ staticApi.AddEndpointFilter((context, next) =>
 });
 staticApi.MapPut("/games", () => Results.Text(hostAddress, "application/json"));
 staticApi.MapGet("/games", () => Results.Text("[]", "application/json"));
-staticApi.MapGet("/filters", () => Results.Text("""{"filters":[]}""", "application/json"));
+// Classic filter navigation needs a first filter to focus.
+staticApi.MapGet("/filters", () => Results.Text("""{"filters":["Tags"]}""", "application/json"));
 staticApi.MapGet("/filtertags", () => Results.Text("[]", "application/json"));
 staticApi.MapGet("/games/filtered", () => Results.Text(
     """{"games":[],"metadata":{"allGamesCount":0,"matchingGamesCount":0}}""", "application/json"));
