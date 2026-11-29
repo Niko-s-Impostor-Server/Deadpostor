@@ -7,6 +7,13 @@ namespace Deadpostor;
 internal static class GameConnection
 {
     private const string WebsiteLink = """<link="https://au.niko233.top">au.niko233.top</link>""";
+    private static readonly string[] LanguageNames =
+    [
+        "English", "Latam", "Brazilian", "Portuguese",
+        "Korean", "Russian", "Dutch", "Filipino",
+        "French", "German", "Italian", "Japanese",
+        "Spanish", "SChinese", "TChinese", "Irish",
+    ];
 
     public static async ValueTask SendZeroNonceAsync(NewConnectionEventArgs request)
     {
@@ -28,7 +35,7 @@ internal static class GameConnection
         }
     }
 
-    public static ValueTask OnHelloAsync(NewConnectionEventArgs request, bool fullDtls)
+    public static ValueTask OnHelloAsync(NewConnectionEventArgs request, IReadOnlyDictionary<string, string>? kickMessages, bool fullDtls)
     {
         var hello = request.HandshakeData;
         int? version = null;
@@ -57,6 +64,17 @@ internal static class GameConnection
         Log.Information("Game connection PlayerName={PlayerName} Version={Version} RemoteEndpoint={RemoteEndpoint}",
             playerName, version, request.Connection.EndPoint.ToString());
 
+        if (language >= LanguageNames.Length)
+        {
+            language = 0;
+        }
+
+        var notice = kickMessages?.GetValueOrDefault(LanguageNames[language]);
+        if (string.IsNullOrWhiteSpace(notice))
+        {
+            notice = GetDefaultNotice(language);
+        }
+
         // Hazel ACKs the Hello after this callback. A game request confirms that the client is connected.
         var firstRequest = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         request.Connection.DataReceived = _ =>
@@ -64,13 +82,13 @@ internal static class GameConnection
             firstRequest.TrySetResult();
             return ValueTask.CompletedTask;
         };
-        _ = SendNoticeAsync(request.Connection, firstRequest.Task, language);
+        _ = SendNoticeAsync(request.Connection, firstRequest.Task, notice);
         return ValueTask.CompletedTask;
     }
 
-    private static async Task SendNoticeAsync(Connection connection, Task firstRequest, uint language)
+    private static async Task SendNoticeAsync(Connection connection, Task firstRequest, string notice)
     {
-        await Task.WhenAny(firstRequest, Task.Delay(TimeSpan.FromSeconds(1)));
+        await Task.WhenAny(firstRequest, Task.Delay(TimeSpan.FromSeconds(5)));
         if (connection.State != ConnectionState.Connected)
         {
             return;
@@ -80,13 +98,13 @@ internal static class GameConnection
         response.Write(true); // Disconnect includes a reason message.
         response.StartMessage(0);
         response.Write((byte)8); // DisconnectReason.Custom
-        response.Write(GetNotice(language) + "\n" + WebsiteLink);
+        response.Write(notice + "\n" + WebsiteLink);
         response.EndMessage();
         await connection.Disconnect("Deadpostor", response);
     }
 
     // SupportedLangs ordinals from the Among Us game Hello.
-    private static string GetNotice(uint language) => language switch
+    private static string GetDefaultNotice(uint language) => language switch
     {
         1 or 12 => "Niko's Impostor Server ha cerrado. Elimina este servidor de tu lista y considera usar otro.",
         2 => "O Niko's Impostor Server foi encerrado. Remova este servidor da sua lista e considere usar outro.",

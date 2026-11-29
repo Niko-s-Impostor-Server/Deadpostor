@@ -1,5 +1,6 @@
 /bin/
 /obj/
 /.vs/
+/logs/
 /server.pem
 /server.key

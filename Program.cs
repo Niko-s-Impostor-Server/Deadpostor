@@ -14,16 +14,18 @@ using Serilog;
 using Serilog.Events;
 
 var configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
-var config = JsonSerializer.Deserialize<ServerConfig>(File.ReadAllText(configPath));
+var config = JsonSerializer.Deserialize<ServerConfig>(File.ReadAllText(configPath), JsonSerializerOptions.Web);
 if (config is null || !IPAddress.TryParse(config.PublicIp, out var publicIp) ||
     publicIp.AddressFamily != AddressFamily.InterNetwork || config.ListenPort is < 1 or > 65532)
 {
     throw new InvalidDataException("config.json requires an IPv4 PublicIp and a ListenPort between 1 and 65532.");
 }
 
+var logPath = Path.Combine(Directory.GetCurrentDirectory(), "logs", "deadpostor-.log");
 using var logger = new LoggerConfiguration()
     .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
     .WriteTo.Console()
+    .WriteTo.File(logPath, rollingInterval: RollingInterval.Day, fileSizeLimitBytes: null, retainedFileCountLimit: null)
     .CreateLogger();
 Log.Logger = logger;
 
@@ -69,7 +71,7 @@ staticApi.MapGet("/games/{gameId}", () => Results.Text(
 staticApi.MapPost("/games", () => Results.Text("""{"Errors":[{"Reason":3}]}""", "application/json", statusCode: 404));
 
 var readers = app.Services.GetRequiredService<ObjectPool<MessageReader>>();
-using var certificate = LoadCertificate(publicIp);
+using var certificate = LoadCertificate(config, publicIp);
 await using var game = new UdpConnectionListener(new IPEndPoint(IPAddress.Any, port), readers);
 await using var auth = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, port + 2), readers);
 await using var fullGame = new DtlsConnectionListener(new IPEndPoint(IPAddress.Any, port + 3), readers);
@@ -77,8 +79,8 @@ await using var fullGame = new DtlsConnectionListener(new IPEndPoint(IPAddress.A
 auth.SetCertificate(certificate);
 fullGame.SetCertificate(certificate);
 auth.NewConnection = GameConnection.SendZeroNonceAsync;
-game.NewConnection = request => GameConnection.OnHelloAsync(request, fullDtls: false);
-fullGame.NewConnection = request => GameConnection.OnHelloAsync(request, fullDtls: true);
+game.NewConnection = request => GameConnection.OnHelloAsync(request, config.KickMessages, fullDtls: false);
+fullGame.NewConnection = request => GameConnection.OnHelloAsync(request, config.KickMessages, fullDtls: true);
 
 await game.StartAsync();
 await auth.StartAsync();
@@ -87,11 +89,13 @@ await app.StartAsync();
 Log.Information("Deadpostor listening on TCP/UDP {Port} and UDP {AuthPort}, {FullDtlsPort}", port, port + 2, port + 3);
 await app.WaitForShutdownAsync();
 
-static X509Certificate2 LoadCertificate(IPAddress publicIp)
+static X509Certificate2 LoadCertificate(ServerConfig config, IPAddress publicIp)
 {
-    var certificatePath = Path.Combine(AppContext.BaseDirectory, "server.pem");
-    var keyPath = Path.Combine(AppContext.BaseDirectory, "server.key");
-    if (File.Exists(certificatePath) || File.Exists(keyPath))
+    var configuredCertificate = string.IsNullOrWhiteSpace(config.CertificatePath) ? null : config.CertificatePath;
+    var configuredKey = string.IsNullOrWhiteSpace(config.KeyPath) ? null : config.KeyPath;
+    var certificatePath = Path.GetFullPath(configuredCertificate ?? "server.pem", AppContext.BaseDirectory);
+    var keyPath = Path.GetFullPath(configuredKey ?? "server.key", AppContext.BaseDirectory);
+    if (configuredCertificate is not null || configuredKey is not null || File.Exists(certificatePath) || File.Exists(keyPath))
     {
         return X509Certificate2.CreateFromPemFile(certificatePath, keyPath);
     }
@@ -105,6 +109,11 @@ static X509Certificate2 LoadCertificate(IPAddress publicIp)
     return request.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(1));
 }
 
-internal sealed record ServerConfig(string PublicIp, int ListenPort);
+internal sealed record ServerConfig(
+    string PublicIp,
+    int ListenPort,
+    string? CertificatePath = null,
+    string? KeyPath = null,
+    IReadOnlyDictionary<string, string>? KickMessages = null);
 
 internal sealed record TokenRequest(string Puid, int ClientVersion);
