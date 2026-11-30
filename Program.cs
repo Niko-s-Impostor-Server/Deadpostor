@@ -16,6 +16,7 @@ using Serilog.Events;
 const int DefaultPort = 22023;
 const string DefaultListenIp = "0.0.0.0";
 const string StaticCacheControl = "public, max-age=86400";
+const string WebsiteUrl = "https://au.niko233.top";
 var configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
 var config = JsonSerializer.Deserialize<ServerConfig>(File.ReadAllText(configPath), JsonSerializerOptions.Web);
 if (config is null || !IPAddress.TryParse(config.PublicIp, out var publicIp) ||
@@ -71,7 +72,17 @@ app.Use((context, next) =>
 
         return Task.CompletedTask;
     });
-    return next(context);
+
+    var path = context.Request.Path;
+    if (path.StartsWithSegments("/api") ||
+        path.StartsWithSegments("/x-api") ||
+        path.StartsWithSegments("/public_api"))
+    {
+        return next(context);
+    }
+
+    response.Redirect(WebsiteUrl);
+    return Task.CompletedTask;
 });
 
 var hostAddress = JsonSerializer.Serialize(new
@@ -91,12 +102,13 @@ app.MapPost("/api/user", (TokenRequest request, HttpResponse response) =>
     return Results.Text(Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(token)));
 });
 
-var staticApi = app.MapGroup("/api");
-staticApi.AddEndpointFilter((context, next) =>
+var staticRoutes = app.MapGroup(string.Empty);
+staticRoutes.AddEndpointFilter((context, next) =>
 {
     context.HttpContext.Response.Headers.CacheControl = StaticCacheControl;
     return next(context);
 });
+var staticApi = staticRoutes.MapGroup("/api");
 staticApi.MapPut("/games", () => Results.Text(hostAddress, "application/json"));
 staticApi.MapGet("/games", () => Results.Text("[]", "application/json"));
 // Classic filter navigation needs a first filter to focus.
@@ -107,6 +119,8 @@ staticApi.MapGet("/games/filtered", () => Results.Text(
 staticApi.MapGet("/games/{gameId}", () => Results.Text(
     """{"Errors":[{"Reason":"GameNotFound"}],"Game":null}""", "application/json", statusCode: 404));
 staticApi.MapPost("/games", () => Results.Text("""{"Errors":[{"Reason":3}]}""", "application/json", statusCode: 404));
+staticRoutes.MapGet("/x-api/games", GetPublicGames);
+staticRoutes.MapGet("/public_api/games", GetPublicGames);
 
 var readers = app.Services.GetRequiredService<ObjectPool<MessageReader>>();
 using var certificate = LoadCertificate(config, publicIp);
@@ -127,6 +141,10 @@ await app.StartAsync();
 Log.Information("Deadpostor listening on TCP {HttpEndpoint} and UDP {GameEndpoint}, {AuthEndpoint}, {FullDtlsEndpoint}",
     httpEndpoint, game.EndPoint, auth.EndPoint, fullGame.EndPoint);
 await app.WaitForShutdownAsync();
+
+static IResult GetPublicGames() => Results.Text(
+    $$"""{"games":[],"regions":[{"id":"dead","name":"Deadpostor","url":"{{WebsiteUrl}}"}]}""",
+    "application/json");
 
 static X509Certificate2 LoadCertificate(ServerConfig config, IPAddress publicIp)
 {
